@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState } from "react"
+import { useRouter } from "next/navigation"
 import { createClient } from "@/utils/supabase/client"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -36,14 +37,11 @@ type EquipmentTypeRow = {
   slug: string
 }
 
-const SCREENING_QUESTIONS = [
-  { id: 1, text: "Will new equipment be installed?" },
-  { id: 2, text: "Will new raw material or chemical be used?" },
-  { id: 3, text: "Will existing operating constraints be removed or modified?" },
-  { id: 4, text: "Will there be a physical change to existing equipment?" },
-  { id: 5, text: "Will there be changes to operational reliability?" },
-  { id: 6, text: "Will there be changes to existing environmental interlocks?" },
-] as const
+type ScreeningQuestion = {
+  id: number
+  question_text: string
+  sort_order: number
+}
 
 type YesNo = "yes" | "no"
 type ScreeningAnswers = Record<number, YesNo | null>
@@ -86,7 +84,11 @@ const initialDetails: ReviewDetails = {
 }
 
 export default function NewReviewPage() {
+  const router = useRouter()
   const [currentStep, setCurrentStep] = useState(1)
+  const [skippedSteps, setSkippedSteps] = useState<Set<number>>(new Set())
+  const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [details, setDetails] = useState<ReviewDetails>(initialDetails)
   const [equipmentTypeOptions, setEquipmentTypeOptions] = useState<EquipmentTypeRow[]>([])
   const [equipmentTypesLoading, setEquipmentTypesLoading] = useState(false)
@@ -119,9 +121,42 @@ export default function NewReviewPage() {
       cancelled = true
     }
   }, [])
-  const [screeningAnswers, setScreeningAnswers] = useState<ScreeningAnswers>(
-    () => Object.fromEntries(SCREENING_QUESTIONS.map((q) => [q.id, null])),
-  )
+  const [screeningQuestions, setScreeningQuestions] = useState<ScreeningQuestion[]>([])
+  const [screeningLoading, setScreeningLoading] = useState(false)
+  const [screeningError, setScreeningError] = useState<string | null>(null)
+  const [screeningAnswers, setScreeningAnswers] = useState<ScreeningAnswers>({})
+
+  useEffect(() => {
+    let cancelled = false
+    const fetchScreening = async () => {
+      setScreeningLoading(true)
+      setScreeningError(null)
+      const supabase = createClient()
+      const response = await supabase
+        .from("screening_questions")
+        .select("id, question_text, sort_order")
+        .order("sort_order")
+      console.log("[Step 3] screening_questions fetch:", response)
+      if (cancelled) return
+      if (response.error) {
+        setScreeningError(response.error.message)
+        setScreeningQuestions([])
+      } else {
+        const rows = (response.data ?? []) as ScreeningQuestion[]
+        setScreeningQuestions(rows)
+        setScreeningAnswers((prev) => {
+          const next: ScreeningAnswers = {}
+          for (const q of rows) next[q.id] = prev[q.id] ?? null
+          return next
+        })
+      }
+      setScreeningLoading(false)
+    }
+    fetchScreening()
+    return () => {
+      cancelled = true
+    }
+  }, [])
   const [level1Questions, setLevel1Questions] = useState<FetchedQuestion[]>([])
   const [level1Loading, setLevel1Loading] = useState(false)
   const [level1Error, setLevel1Error] = useState<string | null>(null)
@@ -288,6 +323,93 @@ export default function NewReviewPage() {
     {},
   )
 
+  const handleSubmit = async () => {
+    setSubmitting(true)
+    setSubmitError(null)
+    const supabase = createClient()
+
+    try {
+      let reviewTypeId: number | null = null
+      if (details.reviewType) {
+        const { data: rtRow, error: rtErr } = await supabase
+          .from("review_types")
+          .select("id")
+          .eq("name", details.reviewType)
+          .maybeSingle()
+        if (rtErr) throw new Error(`review_types lookup: ${rtErr.message}`)
+        reviewTypeId = rtRow?.id ?? null
+      }
+
+      const { data: reviewRow, error: reviewErr } = await supabase
+        .from("reviews")
+        .insert({
+          id_number: details.idNumber,
+          review_type_id: reviewTypeId,
+          project_requestor: details.projectRequestor,
+          project_requestor_email: details.projectRequestorEmail,
+          stems_task_number: details.stemsTaskNumber,
+          notes: details.notes,
+          status: "quarantine",
+          second_reviewer_notes: secondReviewerNotes,
+        })
+        .select("id")
+        .single()
+      if (reviewErr) throw new Error(`reviews insert: ${reviewErr.message}`)
+      const reviewId = reviewRow.id as string
+
+      if (selectedEquipmentTypeIds.length > 0) {
+        const { error } = await supabase.from("review_equipment_types").insert(
+          selectedEquipmentTypeIds.map((equipment_type_id) => ({
+            review_id: reviewId,
+            equipment_type_id,
+          })),
+        )
+        if (error) throw new Error(`review_equipment_types insert: ${error.message}`)
+      }
+
+      const screeningRows = screeningQuestions.map((q) => {
+        const a = screeningAnswers[q.id]
+        return {
+          review_id: reviewId,
+          question_id: q.id,
+          answer: a === "yes" ? true : a === "no" ? false : null,
+        }
+      })
+      if (screeningRows.length > 0) {
+        const { error } = await supabase
+          .from("review_screening_answers")
+          .insert(screeningRows)
+        if (error) throw new Error(`review_screening_answers insert: ${error.message}`)
+      }
+
+      const questionAnswerRows = [
+        ...level1Questions.map((q) => ({
+          review_id: reviewId,
+          question_id: q.id,
+          answer: level1Answers[String(q.id)] ?? "unanswered",
+        })),
+        ...level2Questions.map((q) => ({
+          review_id: reviewId,
+          question_id: q.id,
+          answer: level2Answers[String(q.id)] ?? "unanswered",
+        })),
+      ]
+      if (questionAnswerRows.length > 0) {
+        const { error } = await supabase
+          .from("review_question_answers")
+          .insert(questionAnswerRows)
+        if (error) throw new Error(`review_question_answers insert: ${error.message}`)
+      }
+
+      router.push(`/reviews/${reviewId}`)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unknown error"
+      console.error("[Submit] failed:", err)
+      setSubmitError(message)
+      setSubmitting(false)
+    }
+  }
+
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-5xl flex-col gap-8 p-8">
       <header className="flex flex-col gap-2">
@@ -297,7 +419,7 @@ export default function NewReviewPage() {
         </p>
       </header>
 
-      <Stepper steps={steps} currentStep={currentStep} />
+      <Stepper steps={steps} currentStep={currentStep} skippedStepIds={skippedSteps} />
 
       <section className="flex-1 rounded-lg border bg-card p-8">
         <h2 className="text-xl font-medium">{active.title}</h2>
@@ -405,34 +527,46 @@ export default function NewReviewPage() {
           </div>
         ) : currentStep === 3 ? (
           <div className="mt-6 flex flex-col gap-6">
-            {SCREENING_QUESTIONS.map((q) => (
-              <div
-                key={q.id}
-                className="flex flex-col gap-3 border-b pb-6 last:border-b-0 last:pb-0"
-              >
-                <Label className="text-base font-medium">
-                  {q.id}. {q.text}
-                </Label>
-                <RadioGroup
-                  value={screeningAnswers[q.id] ?? ""}
-                  onValueChange={(v) => setScreeningAnswer(q.id, v as YesNo)}
-                  className="flex gap-6"
+            {screeningLoading ? (
+              <p className="text-sm text-muted-foreground">Loading questions…</p>
+            ) : screeningError ? (
+              <p className="text-sm text-destructive">
+                Failed to load questions: {screeningError}
+              </p>
+            ) : screeningQuestions.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No screening questions available.
+              </p>
+            ) : (
+              screeningQuestions.map((q, idx) => (
+                <div
+                  key={q.id}
+                  className="flex flex-col gap-3 border-b pb-6 last:border-b-0 last:pb-0"
                 >
-                  <div className="flex items-center gap-2">
-                    <RadioGroupItem value="yes" id={`screening-${q.id}-yes`} />
-                    <Label htmlFor={`screening-${q.id}-yes`} className="font-normal">
-                      Yes
-                    </Label>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <RadioGroupItem value="no" id={`screening-${q.id}-no`} />
-                    <Label htmlFor={`screening-${q.id}-no`} className="font-normal">
-                      No
-                    </Label>
-                  </div>
-                </RadioGroup>
-              </div>
-            ))}
+                  <Label className="text-base font-medium">
+                    {idx + 1}. {q.question_text}
+                  </Label>
+                  <RadioGroup
+                    value={screeningAnswers[q.id] ?? ""}
+                    onValueChange={(v) => setScreeningAnswer(q.id, v as YesNo)}
+                    className="flex gap-6"
+                  >
+                    <div className="flex items-center gap-2">
+                      <RadioGroupItem value="yes" id={`screening-${q.id}-yes`} />
+                      <Label htmlFor={`screening-${q.id}-yes`} className="font-normal">
+                        Yes
+                      </Label>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <RadioGroupItem value="no" id={`screening-${q.id}-no`} />
+                      <Label htmlFor={`screening-${q.id}-no`} className="font-normal">
+                        No
+                      </Label>
+                    </div>
+                  </RadioGroup>
+                </div>
+              ))
+            )}
           </div>
         ) : currentStep === 4 ? (
           <div className="mt-6 flex flex-col gap-6">
@@ -634,12 +768,12 @@ export default function NewReviewPage() {
                 <div className="flex flex-col gap-3">
                   <h3 className="text-base font-semibold">Screening Questions</h3>
                   <ul className="flex flex-col gap-2 text-sm">
-                    {SCREENING_QUESTIONS.map((q) => {
+                    {screeningQuestions.map((q, idx) => {
                       const a = screeningAnswers[q.id]
                       return (
                         <li key={q.id} className="flex justify-between gap-4">
                           <span className="text-muted-foreground">
-                            {q.id}. {q.text}
+                            {idx + 1}. {q.question_text}
                           </span>
                           <span className="font-medium capitalize">
                             {a ?? "—"}
@@ -707,9 +841,23 @@ export default function NewReviewPage() {
                   />
                 </div>
 
+                {submitError ? (
+                  <div
+                    role="alert"
+                    className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+                  >
+                    Failed to submit: {submitError}
+                  </div>
+                ) : null}
+
                 <div className="flex justify-end">
-                  <Button size="lg" className="px-8">
-                    Submit for Approval
+                  <Button
+                    size="lg"
+                    className="px-8"
+                    onClick={handleSubmit}
+                    disabled={submitting}
+                  >
+                    {submitting ? "Submitting…" : "Submit for Approval"}
                   </Button>
                 </div>
               </div>
@@ -733,9 +881,9 @@ export default function NewReviewPage() {
               }
             }
 
-            const allScreeningNo = SCREENING_QUESTIONS.every(
-              (q) => screeningAnswers[q.id] === "no",
-            )
+            const allScreeningNo =
+              screeningQuestions.length > 0 &&
+              screeningQuestions.every((q) => screeningAnswers[q.id] === "no")
             const unansweredLevel1 = level1Questions.filter(
               (q) => level1Answers[String(q.id)] === "unanswered",
             )
@@ -869,13 +1017,37 @@ export default function NewReviewPage() {
       <footer className="flex items-center justify-between">
         <Button
           variant="outline"
-          onClick={() => setCurrentStep((s) => Math.max(1, s - 1))}
+          onClick={() => {
+            setCurrentStep((s) => {
+              let next = s - 1
+              while (next >= 1 && skippedSteps.has(next)) next--
+              return Math.max(1, next)
+            })
+          }}
           disabled={currentStep === 1}
         >
           Back
         </Button>
         <Button
-          onClick={() => setCurrentStep((s) => Math.min(steps.length, s + 1))}
+          onClick={() => {
+            if (currentStep === 3) {
+              const answered = screeningQuestions.length
+              const allNo =
+                answered > 0 &&
+                screeningQuestions.every((q) => screeningAnswers[q.id] === "no")
+              if (allNo) {
+                setSkippedSteps(new Set([4, 5]))
+                setCurrentStep(6)
+                return
+              }
+              setSkippedSteps(new Set())
+            }
+            setCurrentStep((s) => {
+              let next = s + 1
+              while (next <= steps.length && skippedSteps.has(next)) next++
+              return Math.min(steps.length, next)
+            })
+          }}
           disabled={currentStep === steps.length}
         >
           Next
