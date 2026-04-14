@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react"
 import Link from "next/link"
-import { useParams } from "next/navigation"
+import { useParams, useRouter } from "next/navigation"
 import { ChevronLeft } from "lucide-react"
 import { createClient } from "@/utils/supabase/client"
 import { Button } from "@/components/ui/button"
@@ -90,6 +90,7 @@ function formatDate(iso: string | null) {
 
 export default function ReviewDetailPage() {
   const params = useParams<{ id: string }>()
+  const router = useRouter()
   const id = params.id
   const [review, setReview] = useState<ReviewDetail | null>(null)
   const [loading, setLoading] = useState(true)
@@ -102,6 +103,20 @@ export default function ReviewDetailPage() {
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [actionLoading, setActionLoading] = useState<"approve" | "request" | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const [printMode, setPrintMode] = useState<null | "short-form" | "questionnaire">(null)
+
+  useEffect(() => {
+    if (!printMode) return
+    const reset = () => setPrintMode(null)
+    window.addEventListener("afterprint", reset)
+    const t = window.setTimeout(() => window.print(), 50)
+    return () => {
+      window.removeEventListener("afterprint", reset)
+      window.clearTimeout(t)
+    }
+  }, [printMode])
 
   useEffect(() => {
     if (!id) return
@@ -254,6 +269,25 @@ export default function ReviewDetailPage() {
     return Array.from(set)
   })()
 
+  const handleDelete = async () => {
+    if (!id) return
+    const ok = window.confirm(
+      `Delete review ${review?.id_number ?? ""}? This will permanently remove all answers and cannot be undone.`,
+    )
+    if (!ok) return
+
+    setDeleting(true)
+    setDeleteError(null)
+    const supabase = createClient()
+    const { error } = await supabase.from("reviews").delete().eq("id", id)
+    if (error) {
+      setDeleteError(error.message)
+      setDeleting(false)
+      return
+    }
+    router.push("/reviews")
+  }
+
   const updateStatus = async (next: "approved" | "in_progress") => {
     if (!id) return
     setActionLoading(next === "approved" ? "approve" : "request")
@@ -303,10 +337,34 @@ export default function ReviewDetailPage() {
 
       <header className="flex items-center justify-between">
         <h1 className="text-2xl font-semibold tracking-tight">Review</h1>
-        <Button variant="outline" asChild>
-          <Link href="/reviews">All Reviews</Link>
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" asChild>
+            <Link href="/reviews">All Reviews</Link>
+          </Button>
+          {review &&
+          ["in_progress", "pending_requestor", "quarantine"].includes(review.status) ? (
+            <Button asChild>
+              <Link href={`/reviews/${id}/edit`}>Continue</Link>
+            </Button>
+          ) : null}
+          <Button
+            variant="destructive"
+            onClick={handleDelete}
+            disabled={deleting || loading || !review}
+          >
+            {deleting ? "Deleting…" : "Delete"}
+          </Button>
+        </div>
       </header>
+
+      {deleteError ? (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+        >
+          Failed to delete: {deleteError}
+        </div>
+      ) : null}
 
       {loading ? (
         <p className="text-sm text-muted-foreground">Loading review…</p>
@@ -360,10 +418,22 @@ export default function ReviewDetailPage() {
           <section className="rounded-lg border bg-card p-6">
             <div className="flex items-center justify-between gap-4">
               <h2 className="text-base font-semibold">Outcome</h2>
-              {review.status === "approved" &&
-              outcomeName === "Short Form + STEMS Approval" ? (
-                <Button onClick={() => window.print()}>Generate Short Form</Button>
-              ) : null}
+              <div className="flex items-center gap-2">
+                {l1Unanswered.length > 0 ? (
+                  <Button
+                    variant="outline"
+                    onClick={() => setPrintMode("questionnaire")}
+                  >
+                    Generate Questionnaire
+                  </Button>
+                ) : null}
+                {review.status === "approved" &&
+                outcomeName === "Short Form + STEMS Approval" ? (
+                  <Button onClick={() => setPrintMode("short-form")}>
+                    Generate Short Form
+                  </Button>
+                ) : null}
+              </div>
             </div>
             {outcomeName ? (
               <span className="mt-3 inline-flex rounded-md border bg-muted px-3 py-1.5 text-sm font-semibold">
@@ -668,12 +738,19 @@ export default function ReviewDetailPage() {
             </section>
           ) : null}
 
-          {review.status === "approved" &&
-          outcomeName === "Short Form + STEMS Approval" ? (
+          {printMode === "short-form" ? (
             <ShortFormPrintArea
               review={review}
               typeName={typeName}
               screeningRows={screeningHistorySorted}
+            />
+          ) : null}
+
+          {printMode === "questionnaire" ? (
+            <QuestionnairePrintArea
+              review={review}
+              typeName={typeName}
+              unansweredGrouped={l1UnansweredGrouped}
             />
           ) : null}
         </>
@@ -804,6 +881,140 @@ function ShortFormPrintArea({
             <div style={{ flex: 1 }}>
               <div style={{ marginBottom: 4 }}>Date Completed:</div>
               <div style={{ borderBottom: "1px solid #000", height: 28, paddingLeft: 4 }}>
+                {today}
+              </div>
+            </div>
+          </div>
+        </footer>
+      </div>
+    </>
+  )
+}
+
+function QuestionnairePrintArea({
+  review,
+  typeName,
+  unansweredGrouped,
+}: {
+  review: ReviewDetail
+  typeName: string
+  unansweredGrouped: Record<string, NestedQuestion[]>
+}) {
+  const today = new Date().toLocaleDateString()
+  const reviewerName = "[Reviewer Name]"
+
+  return (
+    <>
+      <style>{`
+        @media print {
+          body * { visibility: hidden !important; }
+          #questionnaire-print, #questionnaire-print * { visibility: visible !important; }
+          #questionnaire-print { position: absolute; left: 0; top: 0; width: 100%; padding: 24px; }
+          @page { margin: 0.75in; }
+        }
+        #questionnaire-print { display: none; }
+        @media print { #questionnaire-print { display: block; } }
+      `}</style>
+      <div id="questionnaire-print" style={{ color: "#000", fontFamily: "serif" }}>
+        <header style={{ borderBottom: "2px solid #000", paddingBottom: 8, marginBottom: 16 }}>
+          <h1 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>
+            Environmental Review — Project Requestor Questionnaire
+          </h1>
+        </header>
+
+        <section style={{ marginBottom: 20 }}>
+          <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
+            <tbody>
+              <tr>
+                <td style={{ padding: "4px 8px", width: "33%", fontWeight: 600 }}>ID Number</td>
+                <td style={{ padding: "4px 8px" }}>{review.id_number}</td>
+              </tr>
+              <tr>
+                <td style={{ padding: "4px 8px", fontWeight: 600 }}>Review Type</td>
+                <td style={{ padding: "4px 8px" }}>{typeName}</td>
+              </tr>
+              <tr>
+                <td style={{ padding: "4px 8px", fontWeight: 600 }}>Project Requestor</td>
+                <td style={{ padding: "4px 8px" }}>{review.project_requestor ?? "—"}</td>
+              </tr>
+              <tr>
+                <td style={{ padding: "4px 8px", fontWeight: 600 }}>Project Requestor Email</td>
+                <td style={{ padding: "4px 8px" }}>{review.project_requestor_email ?? "—"}</td>
+              </tr>
+              <tr>
+                <td style={{ padding: "4px 8px", fontWeight: 600 }}>STEMS Task Number</td>
+                <td style={{ padding: "4px 8px" }}>{review.stems_task_number ?? "—"}</td>
+              </tr>
+              <tr>
+                <td style={{ padding: "4px 8px", fontWeight: 600 }}>Date</td>
+                <td style={{ padding: "4px 8px" }}>{today}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section style={{ marginBottom: 20 }}>
+          <p style={{ fontSize: 12, lineHeight: 1.5, margin: 0 }}>
+            The following information is required to complete the environmental review
+            for your project. Please provide responses to all questions below and return
+            to {reviewerName} at your earliest convenience.
+          </p>
+        </section>
+
+        <section style={{ marginBottom: 24 }}>
+          {Object.keys(unansweredGrouped).length === 0 ? (
+            <p style={{ fontSize: 12 }}>No outstanding questions.</p>
+          ) : (
+            Object.entries(unansweredGrouped).map(([typeGroupName, qs]) => (
+              <div key={typeGroupName} style={{ marginBottom: 16 }}>
+                <h2
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    margin: "0 0 8px 0",
+                    borderBottom: "1px solid #999",
+                    paddingBottom: 4,
+                  }}
+                >
+                  {typeGroupName}
+                </h2>
+                <ol style={{ fontSize: 12, paddingLeft: 20, margin: 0 }}>
+                  {qs.map((q) => (
+                    <li key={q.id} style={{ marginBottom: 10 }}>
+                      <div style={{ fontWeight: 600 }}>{q.question_text}</div>
+                      {q.help_text ? (
+                        <ul style={{ margin: "4px 0 0 0", paddingLeft: 18 }}>
+                          {q.help_text
+                            .split(/\n+/)
+                            .map((line) => line.trim())
+                            .filter(Boolean)
+                            .map((line, i) => (
+                              <li key={i} style={{ fontSize: 11, color: "#333" }}>
+                                {line}
+                              </li>
+                            ))}
+                        </ul>
+                      ) : null}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ))
+          )}
+        </section>
+
+        <footer style={{ borderTop: "1px solid #000", paddingTop: 16, fontSize: 12 }}>
+          <div style={{ marginBottom: 8 }}>Please return completed questionnaire to:</div>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 32 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ marginBottom: 4 }}>Reviewer:</div>
+              <div style={{ borderBottom: "1px solid #000", height: 24, paddingLeft: 4 }}>
+                {reviewerName}
+              </div>
+            </div>
+            <div style={{ flex: 1 }}>
+              <div style={{ marginBottom: 4 }}>Date Requested:</div>
+              <div style={{ borderBottom: "1px solid #000", height: 24, paddingLeft: 4 }}>
                 {today}
               </div>
             </div>

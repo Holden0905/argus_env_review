@@ -125,16 +125,18 @@ export default function ReviewsListPage() {
                     </td>
                     <td className="px-4 py-3 text-muted-foreground">{formatDate(r.created_at)}</td>
                     <td className="px-4 py-3 text-right">
-                      {r.status === "quarantine" ? (
+                      {["in_progress", "pending_requestor", "quarantine"].includes(
+                        r.status,
+                      ) ? (
                         <Button
                           size="sm"
+                          variant="outline"
                           onClick={(e) => {
                             e.stopPropagation()
-                            router.push(`/reviews/${r.id}`)
+                            router.push(`/reviews/${r.id}/edit`)
                           }}
-                          className="bg-amber-500 text-white hover:bg-amber-600 focus-visible:ring-amber-500"
                         >
-                          Review
+                          Continue
                         </Button>
                       ) : null}
                     </td>
